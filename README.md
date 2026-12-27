@@ -4,6 +4,16 @@ PartsERP 是面向摩托车零部件经销商的单仓采购和库存工作台�
 
 ![PartsERP 库存与补货工作台](docs/workspace-preview.png)
 
+## 最近更新
+
+### 2026-12-27 · PartsERP 首次开源发布
+
+- 上线单仓采购和库存工作台，支持销售出库、补货建议、采购申请审批、比价建单、分批收货和库存流水。
+- 接入 ERP 智能采购助手和 AgentGate。员工共用登录态，助手通过 MCP 查询物料和库存，经用户确认后提交采购申请或创建待下单订单。
+- 增加 Docker Compose 启动配置和本地账号初始化脚本。在独立环境复跑了真实 DeepSeek 查询、分批收货、并发出库和凭证吊销。演示数据下，库存从 45 件出库到 30 件，再分两批收货至 100 件。[联调报告](docs/VERIFICATION.md)
+
+相关提交：[PartsERP 首次发布](https://github.com/wodrake/PartsERP/commit/509dfaf) · [ERP 助手接入](https://github.com/wodrake/ERP-AGENT-open-source/commit/997cc0b)
+
 ## 采购流程
 
 ```mermaid
