@@ -102,7 +102,20 @@ pr=post(wh,confirm,{},key="pr-"+suffix)
 assert post(wh,confirm,{},key="again-"+suffix)["id"]==pr["id"]
 path=f"/requisitions/{pr['id']}"
 post(wh,path+"/approve",{"version":pr["version"]},code=403)
-pr=post(supervisor,path+"/approve",{"version":pr["version"]})
+post(wh,path+"/assistant-approve",{"version":pr["version"]},code=403)
+get(wh,"/requisitions/approval-inbox",403)
+get(supervisor,path+"/submission-status",403)
+assert get(wh,path+"/submission-status")["status"]=="PENDING"
+assert pr["id"] in get(wh,"/requisitions/my-submissions")
+assert pr["id"] not in get(supervisor,"/requisitions/my-submissions")
+assert any(row["id"]==pr["id"] for row in get(supervisor,"/requisitions/approval-inbox"))
+before_review=pr["version"]
+pr=post(supervisor,path+"/assistant-approve",{"version":before_review,"note":"库存与预算已核对"})
+assert get(wh,path+"/submission-status")=={"id":pr["id"],"status":"APPROVED","decisionNote":"库存与预算已核对"}
+assert all(row["id"]!=pr["id"] for row in get(supervisor,"/requisitions/approval-inbox"))
+post(supervisor,path+"/assistant-approve",{"version":before_review},code=409)
+assert any(event["source"]=="assistant" and event["action"]=="approve"
+           for event in get(supervisor,path+"/history"))
 assert get(buyer,path+"/comparison")[0]["eligible"]
 order={"prId":pr["id"],"version":pr["version"],"supplierId":supplier["id"],
        "deliveryDate":next_week,"lines":[line(70,"32.00")]}

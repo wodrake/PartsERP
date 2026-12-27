@@ -148,6 +148,9 @@ class Business {
         return finish(u,"pr",submit?"submit":"draft",s.insert("pr",null,row),source);
     }
     Map<String,Object> prAction(User u,long id,String action,Map<String,Object> in) {
+        return prAction(u,id,action,in,"manual");
+    }
+    Map<String,Object> prAction(User u,long id,String action,Map<String,Object> in,String source) {
         var pr=s.get("pr",id);version(pr,in);
         switch(action) {
             case "approve","reject" -> {
@@ -183,7 +186,7 @@ class Business {
                 }
             }
         }
-        return finish(u,"pr",action,s.save("pr",pr),"manual");
+        return finish(u,"pr",action,s.save("pr",pr),source);
     }
     Map<String,Object> poFields(Map<String,Object> pr,Map<String,Object> in) {
         long supplierId=num(in,"supplierId");

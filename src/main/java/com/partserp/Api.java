@@ -80,6 +80,37 @@ class Api {
         return b.inventory().stream().filter(Api::warning).toList();
     }
 
+    @GetMapping("/erp-api/v1/requisitions/approval-inbox")
+    Object approvals(@RequestHeader(value="Authorization",required=false) String auth) {
+        var user=authenticate(auth);
+        user.allows("supervisor");
+        return s.list("pr").stream()
+            .filter(pr->in(pr,"PENDING") && !user.id().equals(str(pr,"owner")))
+            .toList();
+    }
+
+    @GetMapping("/erp-api/v1/requisitions/my-submissions")
+    Object mySubmissions(@RequestHeader(value="Authorization",required=false) String auth) {
+        var user=authenticate(auth);
+        return s.db.queryForList("""
+            SELECT DISTINCT d.id
+            FROM business_document d
+            JOIN business_event e ON e.kind='pr' AND e.document_id=d.id
+            WHERE d.kind='pr' AND e.action='submit' AND e.source='assistant' AND e.actor=?
+              AND JSON_UNQUOTE(JSON_EXTRACT(d.body,'$.owner'))=?
+            ORDER BY d.id DESC LIMIT 20
+            """,Long.class,user.id(),user.id());
+    }
+
+    @GetMapping("/erp-api/v1/requisitions/{id}/submission-status")
+    Object submissionStatus(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable long id) {
+        var user=authenticate(auth);
+        var pr=s.get("pr",id);
+        if(!user.id().equals(str(pr,"owner")))
+            throw error(HttpStatus.FORBIDDEN,"只能查看自己的提交回执");
+        return map("id",id,"status",pr.get("status"),"decisionNote",str(pr,"decisionNote"));
+    }
+
     @GetMapping("/erp-api/v1/{section}/{id}")
     Object detail(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String section,@PathVariable long id) {
         var user=authenticate(auth);user.allows("warehouse","buyer","supervisor");
@@ -127,7 +158,7 @@ class Api {
         switch(section) {
             case "parts","sales-issues" -> u.allows("warehouse");
             case "suppliers" -> u.allows("buyer");
-            case "requisitions" -> u.allows(switch(a){case "approve","reject"->"supervisor";case "order","return"->"buyer";default->"warehouse";});
+            case "requisitions" -> u.allows(switch(a){case "approve","reject","assistant-approve"->"supervisor";case "order","return"->"buyer";default->"warehouse";});
             case "orders" -> u.allows(a.equals("receipts")?"warehouse":"buyer");
             case "previews" -> u.allows("warehouse","buyer");
             default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
@@ -139,6 +170,7 @@ class Api {
             case "requisitions" -> ()->{
                 if(id==null)return b.createPr(u,input,Boolean.TRUE.equals(input.get("submit")),"manual");
                 if(a.equals("order"))return b.createPo(u,id,input,"manual");
+                if(a.equals("assistant-approve"))return b.prAction(u,id,"approve",input,"assistant");
                 String step=a.isEmpty()?"edit":a;
                 require(Set.of("edit","submit","cancel","approve","reject","return","withdraw").contains(step),"未知申请操作");
                 return b.prAction(u,id,step,input);
