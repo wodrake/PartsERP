@@ -1,0 +1,11 @@
+server:
+  address: ${PARTS_BIND:127.0.0.1}
+  port: ${PARTS_PORT:8081}
+spring:
+  datasource:
+    url: ${PARTS_DB_URL}
+    username: ${PARTS_DB_USER}
+    password: ${PARTS_DB_PASSWORD}
+  jackson:
+    deserialization:
+      use-big-decimal-for-floats: true

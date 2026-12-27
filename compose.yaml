@@ -1,0 +1,106 @@
+name: partserp
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: parts
+      MYSQL_ROOT_PASSWORD: ${PARTS_DB_PASSWORD:?run dev/init_env.py}
+    volumes: [mysql:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysql -h 127.0.0.1 -uroot -Nse 'SELECT 1' parts"]
+      interval: 3s
+      timeout: 4s
+      retries: 35
+  pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gate
+      POSTGRES_USER: gate
+      POSTGRES_PASSWORD: ${PARTS_PG_PASSWORD:?run dev/init_env.py}
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gate", "-d", "gate"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  mongo:
+    image: mongo:7
+    volumes: [mongo:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 4s
+      retries: 25
+  gateway:
+    build: ${AGENTGATE_DIR:-../AgentGate}
+    command: ["agentgate", "-listen", ":8080", "-config", "/parts-config.yaml"]
+    environment:
+      AG_ADMIN: ${AG_ADMIN:?run dev/init_env.py}
+      AG_UPSTREAM_DEEPSEEK: ${AG_UPSTREAM_DEEPSEEK:?set your DeepSeek API key in .env}
+      AG_IAM_CACHE: "1"
+      REDIS_ADDR: redis:6379
+      DATABASE_URL: postgres://gate:${PARTS_PG_PASSWORD:?run dev/init_env.py}@pg:5432/gate?sslmode=disable
+    volumes: ["./deploy/gateway.yaml:/parts-config.yaml:ro"]
+    ports: ["127.0.0.1:${PARTS_GATE_PORT:-18081}:8080"]
+    depends_on:
+      pg: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  erp:
+    build: .
+    environment:
+      PARTS_BIND: 0.0.0.0
+      PARTS_DB_URL: "jdbc:mysql://mysql:3306/parts?allowPublicKeyRetrieval=true&sslMode=DISABLED"
+      PARTS_DB_USER: root
+      PARTS_DB_PASSWORD: ${PARTS_DB_PASSWORD:?run dev/init_env.py}
+      PARTS_GATE_URL: http://gateway:8080
+      PARTS_TOOL_SECRET: ${PARTS_TOOL_SECRET:?run dev/init_env.py}
+    depends_on:
+      mysql: {condition: service_healthy}
+      gateway: {condition: service_started}
+  mcp:
+    build: ${ERP_AGENT_DIR:-../ERP-Agent}
+    command: ["python", "-m", "src.mcp_server.server_main"]
+    environment:
+      ERP_SOURCE: parts
+      ERP_BASE_URL: http://erp:8081/internal/parts
+      PARTS_TOOL_SECRET: ${PARTS_TOOL_SECRET:?run dev/init_env.py}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "9000"
+    depends_on: [erp]
+  backend:
+    build: ${ERP_AGENT_DIR:-../ERP-Agent}
+    command: ["python", "-m", "uvicorn", "src.api_view.web_main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      AG_MANAGED: "1"
+      AG_URL: http://gateway:8080
+      LLM_MODEL: deepseek-flash
+      MONGODB_URI: mongodb://mongo:27017
+      MONGODB_DB_NAME: partserp
+      MCP_SERVER_URL: http://mcp:9000/sse
+      SANDBOX_BACKEND: state
+      ERP_LANGFUSE_ENABLED: "false"
+    depends_on:
+      mongo: {condition: service_healthy}
+      mcp: {condition: service_started}
+      gateway: {condition: service_started}
+  frontend:
+    build: ${ERP_AGENT_DIR:-../ERP-Agent}/frontend
+    environment:
+      INTERNAL_API_ORIGIN: http://backend:8000
+      PARTS_ERP_ORIGIN: http://erp:8081
+    ports: ["127.0.0.1:${PARTS_WEB_PORT:-3001}:3000"]
+    depends_on: [backend, erp]
+volumes:
+  mysql:
+  pg:
+  redis:
+  mongo:

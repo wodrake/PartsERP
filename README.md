@@ -1,0 +1,85 @@
+# PartsERP
+
+PartsERP 是面向摩托车零部件经销商的单仓采购和库存工作台。仓管能从缺货提醒发起采购申请，主管批准数量和预算，采购员比价建单，仓管按实际到货分批入库。后台和内嵌助手共用登录身份，业务数据保存在 MySQL。
+
+![PartsERP 库存与补货工作台](docs/workspace-preview.png)
+
+## 采购流程
+
+```mermaid
+flowchart LR
+  A["销售出库"] --> B["库存预警与补货建议"]
+  B --> C["仓管提交采购申请 PR"]
+  C --> D["主管审批数量与预算"]
+  D --> E["采购员比价并创建订单 PO"]
+  E --> F["复核最新缺口并登记对外下单"]
+  F --> G["采购员登记供应商确认"]
+  G --> H["仓管分批验收入库"]
+  H --> A
+```
+
+- **采购申请和采购订单各有状态。** 申请必审，一张申请最多对应一张订单。批准范围内可直接建单，超量或超预算退回重审，获批后修订原单。成交价格不会随报价表更新。
+- **库存只随实际入库和出库变动。** 供应商确认后才增加待到货量，实际收货增加库存并等量减少待到货。关闭未交余量保留已经入库的实物。
+- **补货依据可查。** 实际库存低于预警线时展示提醒。建议量为目标库存减实际库存和确认待到货，最低为零。未完成的需求另外展示，采购员在下单前复核最新缺口。
+- **助手能代办两步。** 用户确认后可提交采购申请，或从已批申请创建待下单订单。审批、对外下单和实际收货由相应岗位处理。
+
+## 三个仓库怎么连接
+
+| 组件 | 职责 |
+|---|---|
+| PartsERP | Java 21、Spring Boot、Spring JDBC、MySQL、Flyway。负责库存、审批、单据约束和幂等 |
+| ERP 智能采购助手 | Next.js 工作台与 Python Agent。FastAPI 复用托管登录，FastMCP 对接 PartsERP 的公共只读接口。[仓库](https://github.com/wodrake/ERP-AGENT-open-source) |
+| AgentGate | Go 网关，使用 PostgreSQL 和 Redis 管理身份、模型路由、MCP 权限及对话预算。[仓库](https://github.com/wodrake/AgentGate) |
+
+模型调用走 AgentGate。MCP 查询经 AgentGate 到 FastMCP，再访问 Java 的内部只读接口。用户确认后，浏览器携当前会话调用 Java 的业务 API，由 Java 重新向 AgentGate 验证身份，并校验岗位、审批状态和数据版本。这样助手能准备方案，同时采购规则始终由 ERP 执行。
+
+## 用 Docker Compose 本地运行
+
+需要 Git、Docker Compose v2、Python 3.10+ 和可调用 DeepSeek 的 API Key。将三个仓库放在同一父目录下。
+
+```sh
+git clone https://github.com/wodrake/PartsERP.git
+git clone https://github.com/wodrake/AgentGate.git
+git clone https://github.com/wodrake/ERP-AGENT-open-source.git ERP-Agent
+cd PartsERP
+python dev/init_env.py
+```
+
+在生成的本地 `.env` 中填写 `AG_UPSTREAM_DEEPSEEK`。脚本会随机生成管理令牌、只读服务凭证和数据库密码。然后启动并初始化账号。
+
+```sh
+docker compose up -d --build
+docker compose ps
+python dev/demo_accounts.py
+```
+
+- 打开 [采购工作台](http://localhost:3001/parts-erp)。本机生成的 `.local/demo-accounts.json` 中有 `demo_warehouse`、`demo_buyer`、`demo_supervisor` 的用户 ID 与个人凭证，签发时效为七天。
+- 打开 [AgentGate 控制台](http://localhost:18081/ui/#identity) 可管理角色、签发或吊销凭证。管理令牌取自自己的 `.env`。
+- 首次体验可用仓管新增物料和期初库存，用采购员录供应商报价，再由仓管提交采购申请，切到主管批准。返回采购员建单、复核并登记供货，最后由仓管分批收货。
+- 浏览器入口和网关管理端口绑定本机回环。端口占用时可在 `.env` 调整 `PARTS_WEB_PORT`、`PARTS_GATE_PORT`。各服务日志用 `docker compose logs` 查看，`docker compose down` 停止服务并保留业务卷。
+
+### 接到已有服务
+
+已有独立服务时可单独用 `mvn package` 构建 PartsERP，在 Java 设置 `PARTS_DB_URL`、`PARTS_DB_USER`、`PARTS_DB_PASSWORD`、`PARTS_GATE_URL`、`PARTS_TENANT` 与 `PARTS_TOOL_SECRET` 后运行 JAR。推荐给 PartsERP 单独的数据库和租户。
+
+| 服务 | 所需设置 |
+|---|---|
+| AgentGate | 参照 [gateway.yaml](deploy/gateway.yaml) 配置 PartsERP 租户、模型路由和 MCP SSE 服务，启用托管用户、会话和工具授权 |
+| ERP-Agent FastAPI | `AG_MANAGED=1`、`AG_URL` 指向网关。使用独立 MongoDB 库保留 PartsERP 对话 |
+| ERP-Agent FastMCP | `ERP_SOURCE=parts`，`ERP_BASE_URL` 指向 Java 的 `/internal/parts`，只读服务凭证与 Java 一致 |
+| ERP-Agent Next.js | `INTERNAL_API_ORIGIN` 指向 FastAPI，`PARTS_ERP_ORIGIN` 指向 Java。设置后启动或重新构建并访问 `/parts-erp` |
+
+## 真实联调结果
+
+| 验证 | 结果 |
+|---|---|
+| Docker Compose 复现 | 独立环境完成构建、启动和账号初始化，复跑真实模型查询、采购、并发和吊销用例通过 |
+| 浏览器代办 | 仓管登录后，DeepSeek 生成申请卡片，实际编辑、预览、确认并获得 PR 编号 |
+| 真实只读查询 | DeepSeek 经 AgentGate、FastMCP 查到 MySQL 新增物料，流式回答的名称、编码与工具返回一致 |
+| 分批收货 | 期初 45 件，出库 15 件后剩 30 件。采购 70 件，分批收货 30 和 40 件后库存为 100 件 |
+| 并发与幂等 | 103 件库存面对两笔各 80 件的并发出库，只成功一笔。重复确认和收货返回原结果 |
+| 撤权与重审 | 吊销凭证后 Java 和 MCP 首次请求返回 401。重审修订同一订单，关闭未交余量保留已入库数量 |
+
+联调使用真实模型、真实服务与隔离数据库。供应商和库存是演示数据，对外下单仅在系统内演示登记。复测可运行 `python -m pip install httpx` 后执行 `python dev/verify.py`，只测业务接口时加 `--skip-model`。复测会写入演示单据并可能消耗模型额度。[联调报告](docs/VERIFICATION.md)
+
+初版用单个数据库事务串行处理单仓业务写入。库存和流水独立持久化，单据使用 JSON 存储。项目按 MIT 许可发布。[PRD](docs/PartsERP_PRD.md) · [技术设计](docs/PartsERP_TDD.md) · [许可证](LICENSE)

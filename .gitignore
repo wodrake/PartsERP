@@ -1,0 +1,9 @@
+target/
+.env*
+!.env.example
+.local/
+*.log
+.idea/
+__pycache__/
+dev/run_local.py
+dev/copy-demo.cmd

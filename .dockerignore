@@ -1,0 +1,8 @@
+.git
+.env*
+target
+docs
+dev
+*.log
+**/__pycache__
+.local

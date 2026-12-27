@@ -1,0 +1,241 @@
+package com.partserp;
+
+import static com.partserp.Store.*;
+import static com.partserp.Business.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.*;
+import java.util.function.Supplier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.*;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.client.*;
+import java.time.Duration;
+
+@RestController
+class Api {
+    final Business b;
+    final Store s;
+    final Fulfillment f;
+    final RestClient identity;
+    final String tenant,toolSecret;
+    Api(Business b,Store s,Fulfillment f,@Value("${PARTS_GATE_URL:http://127.0.0.1:18080}") String gate,
+        @Value("${PARTS_TENANT:parts}") String tenant,@Value("${PARTS_TOOL_SECRET}") String secret) {
+        this.b=b;this.s=s;this.f=f;this.tenant=tenant;this.toolSecret=secret;
+        if(secret.length()<24) throw new IllegalArgumentException("PARTS_TOOL_SECRET must contain at least 24 characters");
+        var factory=new JdkClientHttpRequestFactory(java.net.http.HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build());
+        factory.setReadTimeout(Duration.ofSeconds(4));
+        identity=RestClient.builder().baseUrl(gate).requestFactory(factory).build();
+    }
+    @SuppressWarnings("unchecked")
+    User authenticate(String auth) {
+        if(auth==null || !auth.startsWith("Bearer ags_"))throw error(HttpStatus.UNAUTHORIZED,"请登录");
+        Map<String,Object> profile;
+        try { profile=identity.get().uri("/identity/me").header("Authorization",auth).retrieve().body(Map.class); }
+        catch(HttpClientErrorException e) {
+            if(e.getStatusCode().value()==401)throw error(HttpStatus.UNAUTHORIZED,"登录已失效");
+            throw error(HttpStatus.SERVICE_UNAVAILABLE,"身份服务暂不可用");
+        } catch(RestClientException e) {throw error(HttpStatus.SERVICE_UNAVAILABLE,"身份服务暂不可用");}
+        if(profile==null || !tenant.equals(profile.get("tenant")) || str(profile,"user").isEmpty())
+            throw error(HttpStatus.FORBIDDEN,"账号未加入 PartsERP 租户");
+        var user=new User(str(profile,"user"),str(profile,"role"));
+        user.allows("warehouse","buyer","supervisor","sysadmin");
+        return user;
+    }
+    @GetMapping("/health")
+    Map<String,Object> health() {return map("ok",s.db.queryForObject("SELECT 1",Integer.class)==1);}
+    @GetMapping("/erp-api/v1/{section}")
+    Object list(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String section) {
+        User u=authenticate(auth);
+        if(section.equals("profile")) return map("user",u.id(),"role",u.role());
+        u.allows("warehouse","buyer","supervisor");
+        return switch(section) {
+            case "inventory" -> b.inventory();
+            case "parts" -> s.list("part").stream().map(x->u.role().equals("warehouse")||u.prices()?x:publicPart(x)).toList();
+            case "suppliers","quotes" -> {u.allows("buyer","supervisor");yield s.list(section.equals("suppliers")?"supplier":"quote");}
+            case "requisitions" -> s.list("pr").stream().map(x->prView(u,x)).toList();
+            case "orders" -> s.list("po").stream().map(x->Fulfillment.poView(x,u.prices())).toList();
+            case "sales-issues" -> {u.allows("warehouse");yield s.list("issue");}
+            case "dashboard" -> map("warnings",b.inventory().stream().filter(Api::warning).count(),
+                "pending",s.list("pr").stream().filter(r->in(r,"PENDING")).count(),
+                "approved",s.list("pr").stream().filter(r->in(r,"APPROVED")).count(),
+                "receiving",s.list("po").stream().filter(r->in(r,"CONFIRMED","PARTIAL")).count());
+            default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
+        };
+    }
+    Map<String,Object> prView(User u,Map<String,Object> x) {
+        if(u.prices()||u.id().equals(str(x,"owner"))) return x;
+        var row=new LinkedHashMap<>(x);row.keySet().removeAll(Set.of("total","owner","reason","reviewer","decisionNote"));
+        row.put("lines",lines(x).stream().map(l->{var visible=new LinkedHashMap<>(l);visible.remove("unitPrice");return visible;}).toList());
+        return row;
+    }
+    static boolean warning(Map<String,Object> x) {
+        return Boolean.TRUE.equals(((Map<?,?>)x.get("partDetail")).get("enabled")) && num(x,"currentQuantity")<num(x,"safetyStock");
+    }
+    @GetMapping("/erp-api/v1/inventory/warnings")
+    Object warnings(@RequestHeader(value="Authorization",required=false) String auth) {
+        authenticate(auth).allows("warehouse","buyer","supervisor");
+        return b.inventory().stream().filter(Api::warning).toList();
+    }
+
+    @GetMapping("/erp-api/v1/{section}/{id}")
+    Object detail(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String section,@PathVariable long id) {
+        var user=authenticate(auth);user.allows("warehouse","buyer","supervisor");
+        return switch(section) {
+            case "requisitions" -> prView(user,s.get("pr",id));
+            case "orders" -> Fulfillment.poView(s.get("po",id),user.prices());
+            case "parts" -> s.get("part",id);
+            default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
+        };
+    }
+
+    @GetMapping("/erp-api/v1/{section}/{id}/{view}")
+    Object read(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String section,
+                @PathVariable long id,@PathVariable String view) {
+        var u=authenticate(auth);u.allows("warehouse","buyer","supervisor");
+        if(section.equals("inventory")&&view.equals("ledger"))
+            return s.db.queryForList("SELECT * FROM stock_ledger WHERE part_id=? ORDER BY id DESC LIMIT 200",id);
+        if(section.equals("requisitions")&&view.equals("comparison"))return b.compare(u,id);
+        if(section.equals("orders")&&view.equals("recheck")) {u.allows("buyer"); return f.check(s.get("po",id));}
+        if(view.equals("history")&&(section.equals("orders")||section.equals("requisitions"))) {
+            String kind=section.equals("orders")?"po":"pr";
+            if(!u.prices() && (!kind.equals("pr")||!u.id().equals(str(s.get("pr",id),"owner"))))
+                return s.db.queryForList("SELECT action,happened_at FROM business_event WHERE kind=? AND document_id=? ORDER BY id DESC",kind,id);
+            return s.db.queryForList("SELECT action,actor,source,snapshot,happened_at FROM business_event WHERE kind=? AND document_id=? ORDER BY id DESC",kind,id);
+        }
+        throw error(HttpStatus.NOT_FOUND,"接口不存在");
+    }
+    @RequestMapping(path={"/erp-api/v1/{section}","/erp-api/v1/{section}/{id}","/erp-api/v1/{section}/{id}/{action}"},method={RequestMethod.POST,RequestMethod.PUT})
+    Map<String,Object> command(@RequestHeader(value="Authorization",required=false) String auth,
+        @RequestHeader(value="Idempotency-Key",required=false) String key,@PathVariable String section,
+        @PathVariable(required=false) Long id,@PathVariable(required=false) String action,@RequestBody Map<String,Object> input) {
+        var u=authenticate(auth);
+        // Check current role before replaying a stored result.
+        String a=action==null?"":action;
+        boolean route=switch(section){
+            case "parts" -> a.isEmpty();
+            case "suppliers" -> a.isEmpty() || (id!=null && a.equals("quotes"));
+            case "sales-issues" -> id==null && a.isEmpty();
+            case "previews" -> id==null ? a.isEmpty() : a.equals("confirm");
+            case "requisitions" -> id!=null || a.isEmpty();
+            case "orders" -> id!=null && !a.isEmpty();
+            default -> false;
+        };
+        if(!route) throw error(HttpStatus.NOT_FOUND,"接口不存在");
+        switch(section) {
+            case "parts","sales-issues" -> u.allows("warehouse");
+            case "suppliers" -> u.allows("buyer");
+            case "requisitions" -> u.allows(switch(a){case "approve","reject"->"supervisor";case "order","return"->"buyer";default->"warehouse";});
+            case "orders" -> u.allows(a.equals("receipts")?"warehouse":"buyer");
+            case "previews" -> u.allows("warehouse","buyer");
+            default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
+        }
+        Supplier<Map<String,Object>> handler=switch(section) {
+            case "parts" -> ()->b.part(u,id,input);
+            case "suppliers" -> ()->a.equals("quotes")?b.quote(u,Objects.requireNonNull(id),input):b.supplier(u,id,input);
+            case "sales-issues" -> ()->b.issue(u,input);
+            case "requisitions" -> ()->{
+                if(id==null)return b.createPr(u,input,Boolean.TRUE.equals(input.get("submit")),"manual");
+                if(a.equals("order"))return b.createPo(u,id,input,"manual");
+                String step=a.isEmpty()?"edit":a;
+                require(Set.of("edit","submit","cancel","approve","reject","return","withdraw").contains(step),"未知申请操作");
+                return b.prAction(u,id,step,input);
+            };
+            case "orders" -> ()->{
+                require(id!=null&&Set.of("recheck","place","supplier-confirm","return-for-approval","revise","close","receipts").contains(a),"未知订单操作");
+                return f.act(u,id,a.equals("receipts")?"receive":a,input);
+            };
+            case "previews" -> ()->id==null?preview(u,input):confirm(u,id);
+            default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
+        };
+        return b.write(u,section+"/"+id+"/"+a,key,input,handler);
+    }
+    Map<String,Object> preview(User u,Map<String,Object> input) {
+        String action=required(input,"action");
+        @SuppressWarnings("unchecked")
+        var payload=(Map<String,Object>)input.get("payload");
+        require(payload!=null,"缺少方案");
+        var summary=proposal(u,action,payload);
+        var preview=s.insert("preview",null,map("owner",u.id(),"role",u.role(),"action",action,"payload",payload,
+            "summary",summary,"expires",Instant.now().plusSeconds(600).toString()));
+        return map("id",preview.get("id"),"summary",summary,"expires",preview.get("expires"));
+    }
+    Map<String,Object> proposal(User u,String action,Map<String,Object> payload) {
+        return switch(action) {
+            case "SUBMIT_PR" -> {
+                u.allows("warehouse");var result=b.prFields(payload);
+                var ids=lines(result).stream().map(x->num(x,"partId")).toList();
+                result.put("inventory",b.inventory().stream().filter(x->ids.contains(num(x,"id"))).toList());yield result;
+            }
+            case "CREATE_PO" -> {
+                u.allows("buyer");var pr=s.get("pr",num(payload,"prId"));
+                conflict(in(pr,"APPROVED"),"申请未获批准或已转单");version(pr,payload);
+                var result=b.poFields(pr,payload);
+                var ids=lines(result).stream().map(x->num(x,"partId")).toList();
+                result.put("quoteVersions",s.list("quote").stream().filter(x->num(x,"supplierId")==num(result,"supplierId")&&
+                    ids.contains(num(x,"partId"))).map(x->map("id",x.get("id"),"version",x.get("version"))).toList());
+                yield result;
+            }
+            default -> throw error(HttpStatus.UNPROCESSABLE_ENTITY,"助手不能执行此动作");
+        };
+    }
+    @SuppressWarnings("unchecked")
+    Map<String,Object> confirm(User u,long id) {
+        var preview=s.get("preview",id);
+        if(!u.id().equals(str(preview,"owner"))||!u.role().equals(str(preview,"role")))throw error(HttpStatus.FORBIDDEN,"确认人或角色已变化");
+        if(preview.get("result") instanceof Map<?,?> previous)return (Map<String,Object>)previous;
+        conflict(Instant.now().isBefore(Instant.parse(str(preview,"expires"))),"预览已过期");
+        var payload=(Map<String,Object>)preview.get("payload");
+        String action=str(preview,"action");
+        conflict(canonical(preview.get("summary")).equals(canonical(proposal(u,action,payload))),"库存、报价或单据已更新，请重新预览");
+        var row=action.equals("SUBMIT_PR")?b.createPr(u,payload,true,"assistant"):b.createPo(u,num(payload,"prId"),payload,"assistant");
+        preview.put("result",row);s.save("preview",preview);return row;
+    }
+    @GetMapping("/internal/parts/api/{group}/{operation}")
+    Object tools(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String group,
+                 @PathVariable String operation,@RequestParam Map<String,String> params) {
+        if(auth==null || !MessageDigest.isEqual(("Bearer "+toolSecret).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8)))
+            throw error(HttpStatus.UNAUTHORIZED,"只读服务凭证无效");
+        String name=params.getOrDefault("name",params.getOrDefault("partName","")).toLowerCase(Locale.ROOT);
+        List<Map<String,Object>> rows=switch(group+"/"+operation) {
+            case "parts/search","parts/page" -> s.list("part").stream().filter(x->Boolean.TRUE.equals(x.get("enabled")))
+                .filter(x->(str(x,"name")+" "+str(x,"partCode")).toLowerCase(Locale.ROOT).contains(name))
+                .filter(x->!params.containsKey("category")||str(x,"category").equals(params.get("category"))).map(Business::publicPart).toList();
+            case "inventory/warning" -> b.inventory().stream().filter(Api::warning).toList();
+            case "inventory/page" -> b.inventory().stream().filter(x->x.get("partDetail").toString().toLowerCase(Locale.ROOT).contains(name)).toList();
+            case "replenishment/suggest" -> b.inventory().stream().filter(x->params.containsKey("partId")?
+                x.get("id").toString().equals(params.get("partId")):warning(x)).toList();
+            default -> throw error(HttpStatus.NOT_FOUND,"未开放此工具接口");
+        };
+        Object data=rows;
+        if(operation.equals("page")) {
+            int size=Math.max(1,Math.min(100,Integer.parseInt(params.getOrDefault("size","10"))));
+            int current=Math.max(1,Integer.parseInt(params.getOrDefault("current","1")));
+            int start=(int)Math.min(rows.size(),(long)(current-1)*size);
+            data=map("records",rows.subList(start,Math.min(rows.size(),start+size)),"total",rows.size(),
+                "size",size,"current",current,"pages",(rows.size()+size-1)/size);
+        }
+        return map("code",200,"message","成功","data",data);
+    }
+    @GetMapping("/internal/parts/api/{group}/get/{id}")
+    Object toolDetail(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable String group,@PathVariable long id) {
+        if(auth==null||!MessageDigest.isEqual(("Bearer "+toolSecret).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8)))
+            throw error(HttpStatus.UNAUTHORIZED,"只读服务凭证无效");
+        Object data=switch(group) {
+            case "parts" -> publicPart(s.get("part",id));
+            case "inventory" -> b.inventory().stream().filter(x->num(x,"id")==id).findFirst().orElseThrow(()->error(HttpStatus.NOT_FOUND,"库存不存在"));
+            default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
+        };
+        return map("code",200,"message","成功","data",data);
+    }
+    @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
+    ResponseEntity<Map<String,Object>> problem(org.springframework.web.server.ResponseStatusException e) {
+        return ResponseEntity.status(e.getStatusCode()).body(map("code",e.getStatusCode().value(),"message",e.getReason()));
+    }
+    @ExceptionHandler({IllegalArgumentException.class,ClassCastException.class})
+    ResponseEntity<Map<String,Object>> invalid(RuntimeException e) {
+        return ResponseEntity.badRequest().body(map("code",400,"message","请求字段格式无效"));
+    }
+}
