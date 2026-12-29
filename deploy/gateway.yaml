@@ -24,3 +24,4 @@ servers:
   parts:
     url: http://mcp:9000/sse
     sse: true
+    delegate: true

@@ -6,6 +6,13 @@ PartsERP 是面向摩托车零部件经销商的单仓采购和库存工作台�
 
 ## 最近更新
 
+### 2026-12-29 · 统一登录、岗位授权与 MCP 委托
+
+- 工作台和助手在同一站点共享 HttpOnly 登录会话。实测停止 Python 助手后，仓管仍能登录工作台、查看库存。
+- 系统管理员可以在岗位职责范围内收回或恢复业务权限。收回仓管的库存查询权限后，页面和助手都无法再查库存；仅关闭 AI 库存工具时，仓管仍可在工作台查询。
+- 七个只读工具改用服务凭证和一次性委托双重验证。升级时请一起更新三个仓库，保留原数据库并运行 Flyway V2 迁移。新 Java 服务拒绝仅带服务凭证的旧客户端。
+- Chrome 和真实 DeepSeek 跑通了申请、主管批准、跨页查回执。24 次双角色并发调用均符合授权预期。[联调报告与 P99 对照](docs/IDENTITY_E2E.md)
+
 ### 2026-12-27 · 独立聊天与工作台共用采购申请审批
 
 - **仓管提交与跟进**。在独立聊天页或工作台侧栏生成采购申请（PR），编辑预览并确认提交。回执从 ERP 按申请人读取，同一账号换到另一入口也能找到。点击「查看最新状态」可查看当前状态和主管意见。
@@ -44,7 +51,7 @@ flowchart LR
 | 组件 | 职责 |
 |---|---|
 | PartsERP | Java 21、Spring Boot、Spring JDBC、MySQL、Flyway。负责库存、审批、单据约束和幂等 |
-| ERP 智能采购助手 | Next.js 工作台与 Python Agent。FastAPI 复用托管登录，FastMCP 对接 PartsERP 的公共只读接口。[仓库](https://github.com/wodrake/ERP-AGENT-open-source) |
+| ERP 智能采购助手 | Next.js 工作台与 Python Agent。Next.js 直接代理 IAM 登录，FastMCP 带一次性用户委托访问 PartsERP 的只读接口。[仓库](https://github.com/wodrake/ERP-AGENT-open-source) |
 | AgentGate | Go 网关，使用 PostgreSQL 和 Redis 管理身份、模型路由、MCP 权限及对话预算。[仓库](https://github.com/wodrake/AgentGate) |
 
 模型调用走 AgentGate。MCP 查询经 AgentGate 到 FastMCP，再访问 Java 的内部只读接口。用户确认后，浏览器携当前会话调用 Java 的业务 API，由 Java 重新向 AgentGate 验证身份，并校验岗位、审批状态和数据版本。这样助手能准备方案，同时采购规则始终由 ERP 执行。
@@ -69,7 +76,8 @@ docker compose ps
 python dev/demo_accounts.py
 ```
 
-- 打开 [采购工作台](http://localhost:3001/parts-erp)。本机生成的 `.local/demo-accounts.json` 中有 `demo_warehouse`、`demo_buyer`、`demo_supervisor` 的用户 ID 与个人凭证，签发时效为七天。
+- 打开 [采购工作台](http://localhost:3001/parts-erp)。本机生成的 `.local/demo-accounts.json` 中有 `demo_warehouse`、`demo_buyer`、`demo_supervisor`、`demo_sysadmin` 的用户 ID 与个人凭证，签发时效为七天。
+- 用系统管理员登录工作台可调整岗位业务权限。已初始化的环境请在 AgentGate 中给现有 sysadmin 角色创建账号、签发凭证，不要覆盖旧的账号文件。岗位上限、审批人限制和预算校验仍由服务端执行。详见[身份与权限联调报告](docs/IDENTITY_E2E.md)。
 - 打开 [AgentGate 控制台](http://localhost:18081/ui/#identity) 可管理角色、签发或吊销凭证。管理令牌取自自己的 `.env`。
 - 首次体验可用仓管新增物料和期初库存，用采购员录供应商报价，再由仓管提交采购申请，切到主管批准。返回采购员建单、复核并登记供货，最后由仓管分批收货。
 - 浏览器入口和网关管理端口绑定本机回环。端口占用时可在 `.env` 调整 `PARTS_WEB_PORT`、`PARTS_GATE_PORT`。各服务日志用 `docker compose logs` 查看，`docker compose down` 停止服务并保留业务卷。
@@ -80,10 +88,10 @@ python dev/demo_accounts.py
 
 | 服务 | 所需设置 |
 |---|---|
-| AgentGate | 参照 [gateway.yaml](deploy/gateway.yaml) 配置 PartsERP 租户、模型路由和 MCP SSE 服务，启用托管用户、会话和工具授权 |
+| AgentGate | 参照 [gateway.yaml](deploy/gateway.yaml) 配置 PartsERP 租户、模型路由和 MCP SSE 服务，设置 `AG_PARTS_SERVER=parts` 对已有配置强制启用一次性委托。使用 Redis 7 |
 | ERP-Agent FastAPI | `AG_MANAGED=1`、`AG_URL` 指向网关。使用独立 MongoDB 库保留 PartsERP 对话 |
 | ERP-Agent FastMCP | `ERP_SOURCE=parts`，`ERP_BASE_URL` 指向 Java 的 `/internal/parts`，只读服务凭证与 Java 一致 |
-| ERP-Agent Next.js | `INTERNAL_API_ORIGIN` 指向 FastAPI，`PARTS_ERP_ORIGIN` 指向 Java。设置后启动或重新构建并访问 `/parts-erp` |
+| ERP-Agent Next.js | `IAM_ORIGIN` 指向 AgentGate，`INTERNAL_API_ORIGIN` 指向 FastAPI，`PARTS_ERP_ORIGIN` 指向 Java。设置后启动或重新构建并访问 `/parts-erp` |
 
 ## 真实联调结果
 

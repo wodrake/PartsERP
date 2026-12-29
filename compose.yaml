@@ -46,6 +46,7 @@ services:
     environment:
       AG_ADMIN: ${AG_ADMIN:?run dev/init_env.py}
       AG_UPSTREAM_DEEPSEEK: ${AG_UPSTREAM_DEEPSEEK:?set your DeepSeek API key in .env}
+      AG_PARTS_SERVER: parts
       AG_IAM_CACHE: "1"
       REDIS_ADDR: redis:6379
       DATABASE_URL: postgres://gate:${PARTS_PG_PASSWORD:?run dev/init_env.py}@pg:5432/gate?sslmode=disable
@@ -95,6 +96,7 @@ services:
   frontend:
     build: ${ERP_AGENT_DIR:-../ERP-Agent}/frontend
     environment:
+      IAM_ORIGIN: http://gateway:8080
       INTERNAL_API_ORIGIN: http://backend:8000
       PARTS_ERP_ORIGIN: http://erp:8081
     ports: ["127.0.0.1:${PARTS_WEB_PORT:-3001}:3000"]

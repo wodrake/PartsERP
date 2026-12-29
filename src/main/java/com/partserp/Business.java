@@ -13,11 +13,14 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 class Business {
-    record User(String id, String role) {
+    record User(String id, String role, List<String> permissions) {
+        void need(String permission) {
+            if(!permissions.contains(permission)) throw error(HttpStatus.FORBIDDEN,"当前岗位未获此业务权限");
+        }
         void allows(String... roles) {
             if (!List.of(roles).contains(role)) throw error(HttpStatus.FORBIDDEN,"当前岗位无权操作");
         }
-        boolean prices() { return role.equals("buyer") || role.equals("supervisor"); }
+        boolean prices() { return permissions.contains("quotes"); }
     }
     final Store s;
     Business(Store store) { s=store; }

@@ -42,10 +42,10 @@ def manage(data):
 
 def identity(role):
     uid = "parts_" + role + "_" + uuid.uuid4().hex[:12]
-    name = {"warehouse": "仓库管理员", "buyer": "采购员", "supervisor": "采购主管"}[role]
+    name = {"warehouse": "仓库管理员", "buyer": "采购员", "supervisor": "采购主管", "sysadmin":"权限管理员"}[role]
     manage({"action": "create", "id": uid, "name": name, "role": role})
     credential = manage({"action": "issue", "id": uid, "days": 1})["secret"]
-    result=expect(client.post(site+"/api/identity/login",json={"user":uid,"credential":credential}))
+    result=expect(client.post(gate+"/identity/login",headers={"X-ERP-User":uid,"Authorization":"Bearer "+credential}))
     return {"Authorization":"Bearer "+result["session"]},uid
 
 
@@ -83,6 +83,55 @@ get(wh,"/quotes",403)
 # Verify the real AgentGate -> FastMCP -> Java read path and model chat.
 mcp=expect(client.post(gate+"/mcp",headers=wh,json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"part_search","arguments":{"name":name}}}))
 assert part["partCode"] in json.dumps(mcp,ensure_ascii=False)
+if "--permissions" in sys.argv:
+    # Isolated tenant only. Ensure both policies are restored even on failure.
+    from concurrent.futures import ThreadPoolExecutor
+    sysadmin,_=identity("sysadmin")
+    get(wh,"/permissions",403)
+    def policy(role):
+        return next(r for r in get(sysadmin,"/permissions") if r["role"]==role)
+    def save(row,permissions,code=200):
+        return post(sysadmin,"/permissions",{"role":row["role"],"revision":row["revision"],"permissions":permissions},code=code)
+    def tool(user,name,args):
+        return client.post(gate+"/mcp",headers=user,json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}})
+    def allowed(user,name="inventory_get",args=None):
+        body=expect(tool(user,name,{"id":pid} if args is None else args))
+        result=body["result"]
+        if result.get("isError"):
+            assert "权限" in result["content"][0]["text"]
+            return False
+        assert json.loads(result["content"][0]["text"])["code"]==200
+        return True
+    for name_,params in zip(tools,[{"name":name},{"id":pid},{},{},{},{"id":pid},{"part_id":pid}]):
+        assert allowed(wh,name_,params),name_
+    original=policy("warehouse")
+    grants=original["permissions"]
+    assert "inventory" in grants
+    save(original,grants+["approve"],422)
+    changed=save(original,[x for x in grants if x!="inventory"])
+    try:
+        save(original,grants,409)
+        get(wh,"/inventory",403)
+        get(wh,f"/inventory/{pid}/ledger",403)
+        assert get(wh,"/dashboard")["warnings"] is None
+        assert allowed(wh,"part_query",{"id":pid})
+        assert not allowed(wh)
+        assert not allowed(wh,"replenishment_suggest",{"part_id":pid})
+        with ThreadPoolExecutor(8) as pool:
+            assert list(pool.map(allowed,[wh,buyer]*12))==[False,True]*12
+    finally:
+        save(changed,grants)
+    assert allowed(wh)
+    assert find_stock()["currentQuantity"]==30
+    try:
+        manage({"action":"role","id":"warehouse","tenant":"parts","tools":[t for t in tools if t!="inventory_get"]})
+        expect(tool(wh,"inventory_get",{"id":pid}),403)
+        assert find_stock()["currentQuantity"]==30
+    finally:
+        manage({"action":"role","id":"warehouse","tenant":"parts","tools":tools})
+    assert allowed(wh)
+    print("POLICY PASS: 7 tools, ERP revoke/restore, 24 mixed calls, stale edit, AI-only denial and restore",flush=True)
 if "--skip-model" not in sys.argv:
     chat=client.post(site+"/api/chat/stream",headers=wh,json={
         "user_id":warehouse_id,"thread_id":uuid.uuid4().hex,
@@ -109,6 +158,17 @@ assert get(wh,path+"/submission-status")["status"]=="PENDING"
 assert pr["id"] in get(wh,"/requisitions/my-submissions")
 assert pr["id"] not in get(supervisor,"/requisitions/my-submissions")
 assert any(row["id"]==pr["id"] for row in get(supervisor,"/requisitions/approval-inbox"))
+if "--permissions" in sys.argv:
+    original=policy("supervisor")
+    changed=save(original,[x for x in original["permissions"] if x!="approve"])
+    try:
+        get(supervisor,"/requisitions/approval-inbox",403)
+        post(supervisor,path+"/assistant-approve",{"version":pr["version"]},code=403)
+        post(supervisor,path+"/approve",{"version":pr["version"]},code=403)
+        assert get(wh,path+"/submission-status")["status"]=="PENDING"
+    finally:
+        save(changed,original["permissions"])
+    print("APPROVAL PASS: denied both approval paths while disabled, PR unchanged",flush=True)
 before_review=pr["version"]
 pr=post(supervisor,path+"/assistant-approve",{"version":before_review,"note":"库存与预算已核对"})
 assert get(wh,path+"/submission-status")=={"id":pr["id"],"status":"APPROVED","decisionNote":"库存与预算已核对"}
