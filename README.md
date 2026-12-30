@@ -10,7 +10,7 @@ PartsERP 是面向摩托车零部件经销商的单仓采购和库存工作台�
 
 - 工作台和助手在同一站点共享 HttpOnly 登录会话。实测停止 Python 助手后，仓管仍能登录工作台、查看库存。
 - 系统管理员可以在岗位职责范围内收回或恢复业务权限。收回仓管的库存查询权限后，页面和助手都无法再查库存；仅关闭 AI 库存工具时，仓管仍可在工作台查询。
-- 七个只读工具改用服务凭证和一次性委托双重验证。升级时请一起更新三个仓库，保留原数据库并运行 Flyway V2 迁移。新 Java 服务拒绝仅带服务凭证的旧客户端。
+- 助手开放 11 个查询工具、2 个临时预览工具。正式提交、批准和建单必须由用户确认，Java 重新校验。升级时同步三个服务、租户白名单与已有角色授权，保留原数据库并运行 Flyway V2 迁移。详见[工具清单和验证结果](docs/MCP_TIERS.md)。
 - Chrome 和真实 DeepSeek 跑通了申请、主管批准、跨页查回执。24 次双角色并发调用均符合授权预期。[联调报告与 P99 对照](docs/IDENTITY_E2E.md)
 
 ### 2026-12-27 · 独立聊天与工作台共用采购申请审批
@@ -51,10 +51,10 @@ flowchart LR
 | 组件 | 职责 |
 |---|---|
 | PartsERP | Java 21、Spring Boot、Spring JDBC、MySQL、Flyway。负责库存、审批、单据约束和幂等 |
-| ERP 智能采购助手 | Next.js 工作台与 Python Agent。Next.js 直接代理 IAM 登录，FastMCP 带一次性用户委托访问 PartsERP 的只读接口。[仓库](https://github.com/wodrake/ERP-AGENT-open-source) |
+| ERP 智能采购助手 | Next.js 工作台与 Python Agent。Next.js 直接代理 IAM 登录，FastMCP 带一次性用户委托访问 PartsERP 的查询和预览接口。[仓库](https://github.com/wodrake/ERP-AGENT-open-source) |
 | AgentGate | Go 网关，使用 PostgreSQL 和 Redis 管理身份、模型路由、MCP 权限及对话预算。[仓库](https://github.com/wodrake/AgentGate) |
 
-模型调用走 AgentGate。MCP 查询经 AgentGate 到 FastMCP，再访问 Java 的内部只读接口。用户确认后，浏览器携当前会话调用 Java 的业务 API，由 Java 重新向 AgentGate 验证身份，并校验岗位、审批状态和数据版本。这样助手能准备方案，同时采购规则始终由 ERP 执行。
+模型调用走 AgentGate。助手查询、比价和生成预览经 AgentGate 到 FastMCP，再由 Java 兑换一次性委托。确认提交时，Next.js 带个人会话直接调用 Java 业务接口。Java 向 IAM 核实身份，检查岗位、单据状态、版本和适用的预览快照。ERP 工作台原生操作保留独立入口。
 
 ## 用 Docker Compose 本地运行
 
@@ -68,7 +68,7 @@ cd PartsERP
 python dev/init_env.py
 ```
 
-在生成的本地 `.env` 中填写 `AG_UPSTREAM_DEEPSEEK`。脚本会随机生成管理令牌、只读服务凭证和数据库密码。然后启动并初始化账号。
+在生成的本地 `.env` 中填写 `AG_UPSTREAM_DEEPSEEK`。脚本会随机生成管理令牌、工具服务凭证和数据库密码。然后启动并初始化账号。
 
 ```sh
 docker compose up -d --build
@@ -90,7 +90,7 @@ python dev/demo_accounts.py
 |---|---|
 | AgentGate | 参照 [gateway.yaml](deploy/gateway.yaml) 配置 PartsERP 租户、模型路由和 MCP SSE 服务，设置 `AG_PARTS_SERVER=parts` 对已有配置强制启用一次性委托。使用 Redis 7 |
 | ERP-Agent FastAPI | `AG_MANAGED=1`、`AG_URL` 指向网关。使用独立 MongoDB 库保留 PartsERP 对话 |
-| ERP-Agent FastMCP | `ERP_SOURCE=parts`，`ERP_BASE_URL` 指向 Java 的 `/internal/parts`，只读服务凭证与 Java 一致 |
+| ERP-Agent FastMCP | `ERP_SOURCE=parts`，`ERP_BASE_URL` 指向 Java 的 `/internal/parts`，工具服务凭证与 Java 一致 |
 | ERP-Agent Next.js | `IAM_ORIGIN` 指向 AgentGate，`INTERNAL_API_ORIGIN` 指向 FastAPI，`PARTS_ERP_ORIGIN` 指向 Java。设置后启动或重新构建并访问 `/parts-erp` |
 
 ## 真实联调结果

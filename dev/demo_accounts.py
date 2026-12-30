@@ -15,6 +15,12 @@ settings = dict(line.split("=", 1) for line in (root / ".env").read_text(encodin
                 if line and not line.startswith("#") and "=" in line)
 gateway = f"http://127.0.0.1:{settings.get('PARTS_GATE_PORT', '18081')}"
 tools = ["part_search", "part_query", "part_page", "inventory_warning", "inventory_page", "inventory_get", "replenishment_suggest"]
+role_tools = {
+    "warehouse": tools + ["pr_submissions", "pr_receipt", "pr_preview"],
+    "buyer": tools + ["quote_compare", "po_preview"],
+    "supervisor": tools + ["approval_inbox", "quote_compare"],
+    "sysadmin": [],
+}
 
 
 def manage(payload):
@@ -27,7 +33,7 @@ def manage(payload):
 
 accounts = {}
 for role in ("warehouse", "buyer", "supervisor", "sysadmin"):
-    manage({"action": "role", "id": role, "tenant": "parts", "tools": tools if role != "sysadmin" else []})
+    manage({"action": "role", "id": role, "tenant": "parts", "tools": role_tools[role]})
     uid = "demo_" + role
     manage({"action": "create", "id": uid, "name": "Demo " + role, "role": role})
     secret = manage({"action": "issue", "id": uid, "days": 7})["secret"]

@@ -61,7 +61,7 @@ with sync_playwright() as pw:
             toggle()
         assert status(tab,"inventory")==200
         print("PASS revoke and restore business permission via admin UI, same session")
-        if os.getenv("TEST_REAL_CHAT"):
+        if os.getenv("TEST_REAL_CHAT") or os.getenv("TEST_CARD_FLOW"):
             name="制动片"+uuid.uuid4().hex[:7]
             part=tab.evaluate("""async name=>{
                 const r=await fetch("/erp-api/v1/parts",{method:"POST",
@@ -72,13 +72,44 @@ with sync_playwright() as pw:
                 if(!r.ok)throw Error("create part "+r.status);
                 return await r.json();
             }""",name)
+            if os.getenv("TEST_CARD_FLOW"):
+                # Only replace the chat stream. Session, gateway, tools, Java and databases stay real.
+                def reply(page, action):
+                    content="PARTS_ACTION "+json.dumps(action)
+                    stream="event: token\ndata: "+json.dumps({"content":content})+"\n\n"
+                    page.route("**/api/chat/stream",lambda route:route.fulfill(
+                        status=200,content_type="text/event-stream",body=stream))
+                reply(tab,{"action":"SUBMIT_PR","lines":[{"partId":part["id"],"quantity":70}],"reason":"库存补货"})
+                reply(supervisor,{"action":"LIST_PENDING_APPROVALS"})
+            buyer=login("buyer","/")
+            buyer.evaluate("""async part=>{
+              const save=async(path,body)=>{
+                const r=await fetch("/erp-api/v1"+path,{method:"POST",headers:{"X-ERP-Binding":sessionStorage.getItem("erp.binding"),
+                   "Idempotency-Key":crypto.randomUUID(),"Content-Type":"application/json"},body:JSON.stringify(body)});
+                if(!r.ok)throw Error("fixture "+r.status);
+                return await r.json();
+              };
+              const supplier=await save("/suppliers",{code:"S"+part.id,name:"Test "+part.id});
+              await save("/suppliers/"+supplier.id+"/quotes",{partId:part.id,unitPrice:"32",leadDays:1,quotedOn:new Date().toISOString().slice(0,10)});
+            }""",part)
             tab.reload()
             def ask(page,text):
                 page.get_by_label("采购问题").fill(text)
                 page.get_by_text("发送",exact=True).click()
-            ask(tab,f"请用 part_search 查询 {name}，物料 ID {part['id']}，再查补货建议，生成采购申请卡片，补 70 件。")
+            def rows(page, path):
+                return page.evaluate("""async path=>{
+                  const r=await fetch("/erp-api/v1/"+path,{headers:{"X-ERP-Binding":sessionStorage.getItem("erp.binding")}});
+                  if(!r.ok)throw Error("read "+r.status);
+                  return r.json();
+                }""",path)
+            before={r["id"] for r in rows(tab,"requisitions")}
+            ask(tab,f"请查询 {name}，物料 ID {part['id']}，再查补货建议，生成采购申请卡片，补 70 件。")
             tab.get_by_text("编辑申请方案").click(timeout=120000)
+            from datetime import date, timedelta
+            tab.locator('[name="dueDate"]').fill((date.today()+timedelta(days=10)).isoformat())
             tab.get_by_text("确认",exact=True).click()
+            tab.get_by_text("确认提交",exact=True).wait_for()
+            assert {r["id"] for r in rows(tab,"requisitions")}==before
             with tab.expect_response("**/confirm") as response:
                 tab.get_by_text("确认提交").click()
             req=response.value.json()
@@ -87,6 +118,7 @@ with sync_playwright() as pw:
             ask(supervisor,"现在有哪些需要批准的 PR？")
             supervisor.get_by_text("审核 "+number,exact=True).click()
             supervisor.get_by_label("审批意见").fill("授权联调已核对")
+            assert rows(supervisor,"requisitions/"+str(req["id"]))["status"]=="PENDING"
             supervisor.get_by_text("确认批准",exact=True).click()
             supervisor.get_by_text(number+" 已批准。",exact=True).wait_for()
             warehouse.reload()
@@ -94,7 +126,20 @@ with sync_playwright() as pw:
             receipt=warehouse.get_by_label("提交回执 "+number)
             receipt.get_by_text("查看最新状态").click()
             receipt.get_by_text("审批意见：授权联调已核对").wait_for()
-            print("PASS real model PR, supervisor approval, cross-page receipt",number)
+            if os.getenv("TEST_CARD_FLOW"):
+                reply(buyer,{"action":"COMPARE_PR","prId":req["id"]})
+            ask(buyer,f"请为已批准的 PR 编号 {req['id']} 比价，展示比价卡片，我自己确认。")
+            buyer.get_by_text("编辑方案",exact=True).first.click(timeout=120000)
+            buyer.get_by_text("确认",exact=True).click()
+            buyer.get_by_text("确认提交",exact=True).wait_for()
+            assert rows(buyer,"requisitions/"+str(req["id"]))["status"]=="APPROVED"
+            assert not any(r["prId"]==req["id"] for r in rows(buyer,"orders"))
+            with buyer.expect_response("**/confirm") as response:
+                buyer.get_by_text("确认提交",exact=True).click()
+            order=response.value.json()
+            assert order["prId"]==req["id"] and order["status"]=="READY"
+            print("PASS quote comparison, preview and buyer confirmation")
+            print("PASS PR, supervisor approval, cross-page receipt",number,"fixture" if os.getenv("TEST_CARD_FLOW") else "live")
         tab.locator(".erp-account summary").click()
         with tab.expect_response("**/identity/logout") as result:
             tab.get_by_text("退出登录").click()

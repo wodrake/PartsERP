@@ -6,7 +6,7 @@ tenants:
     # Digest-only bootstrap identifier. Employees authenticate using managed sessions.
     hash: 18301f78eea02881ea9dd119cf94f47a6f57e485f7645bce58d377ec5bb9d820
     models: [deepseek-flash]
-    allow: [part_search, part_query, part_page, inventory_warning, inventory_page, inventory_get, replenishment_suggest]
+    allow: [part_search, part_query, part_page, inventory_warning, inventory_page, inventory_get, replenishment_suggest, pr_submissions, pr_receipt, approval_inbox, quote_compare, pr_preview, po_preview]
     rpm: 200
     tpm: 800000
     sse: 8

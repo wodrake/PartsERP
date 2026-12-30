@@ -102,7 +102,9 @@ class Api {
 
     @GetMapping("/erp-api/v1/requisitions/approval-inbox")
     Object approvals(@RequestHeader(value="Authorization",required=false) String auth) {
-        var user=authenticate(auth);
+        return inbox(authenticate(auth));
+    }
+    Object inbox(User user) {
         user.allows("supervisor");user.need("approve");
         return s.list("pr").stream()
             .filter(pr->in(pr,"PENDING") && !user.id().equals(str(pr,"owner")))
@@ -111,7 +113,9 @@ class Api {
 
     @GetMapping("/erp-api/v1/requisitions/my-submissions")
     Object mySubmissions(@RequestHeader(value="Authorization",required=false) String auth) {
-        var user=authenticate(auth);
+        return submissions(authenticate(auth));
+    }
+    Object submissions(User user) {
         return s.db.queryForList("""
             SELECT DISTINCT d.id
             FROM business_document d
@@ -124,7 +128,9 @@ class Api {
 
     @GetMapping("/erp-api/v1/requisitions/{id}/submission-status")
     Object submissionStatus(@RequestHeader(value="Authorization",required=false) String auth,@PathVariable long id) {
-        var user=authenticate(auth);
+        return receipt(authenticate(auth),id);
+    }
+    Object receipt(User user,long id) {
         var pr=s.get("pr",id);
         if(!user.id().equals(str(pr,"owner")))
             throw error(HttpStatus.FORBIDDEN,"只能查看自己的提交回执");
@@ -172,7 +178,7 @@ class Api {
             case "parts" -> a.isEmpty();
             case "suppliers" -> a.isEmpty() || (id!=null && a.equals("quotes"));
             case "sales-issues" -> id==null && a.isEmpty();
-            case "previews" -> id==null ? a.isEmpty() : a.equals("confirm");
+            case "previews" -> id!=null && a.equals("confirm");
             case "requisitions" -> id!=null || a.isEmpty();
             case "orders" -> id!=null && !a.isEmpty();
             default -> false;
@@ -204,6 +210,8 @@ class Api {
         if(Set.of("order","quotes.edit").contains(permission))u.need("quotes");
         if(Set.of("issue","parts.edit","receive","order").contains(permission))u.need("inventory");
         if(Set.of("parts.edit","issue","request","order").contains(permission))u.need("catalog");
+        if(section.equals("previews") || a.equals("assistant-approve"))
+            require(Boolean.TRUE.equals(input.get("confirmed")), "请在确认卡片上明确确认");
         Supplier<Map<String,Object>> handler=switch(section) {
             case "parts" -> ()->b.part(u,id,input);
             case "suppliers" -> ()->a.equals("quotes")?b.quote(u,Objects.requireNonNull(id),input):b.supplier(u,id,input);
@@ -220,7 +228,7 @@ class Api {
                 require(id!=null&&Set.of("recheck","place","supplier-confirm","return-for-approval","revise","close","receipts").contains(a),"未知订单操作");
                 return f.act(u,id,a.equals("receipts")?"receive":a,input);
             };
-            case "previews" -> ()->id==null?preview(u,input):confirm(u,id);
+            case "previews" -> ()->confirm(u,id);
             default -> throw error(HttpStatus.NOT_FOUND,"接口不存在");
         };
         return b.write(u,section+"/"+id+"/"+a,key,input,handler);
@@ -267,8 +275,14 @@ class Api {
         preview.put("result",row);s.save("preview",preview);return row;
     }
     @SuppressWarnings("unchecked")
-    void delegated(String grant,String endpoint) {
+    User delegated(String grant,String endpoint) {
         String tool=switch(endpoint){
+            case "workflow/submissions" -> "pr_submissions";
+            case "workflow/receipt" -> "pr_receipt";
+            case "workflow/inbox" -> "approval_inbox";
+            case "workflow/compare" -> "quote_compare";
+            case "workflow/pr" -> "pr_preview";
+            case "workflow/po" -> "po_preview";
             case "parts/search" -> "part_search";
             case "parts/get" -> "part_query";
             case "parts/page" -> "part_page";
@@ -291,15 +305,51 @@ class Api {
             throw error(HttpStatus.FORBIDDEN,"委托范围不符");
         String role=str(p,"role");
         var u=new User(str(p,"user"),role,policies.effective(role));
-        u.need("catalog");
-        if(!endpoint.startsWith("parts/"))u.need("inventory");
+        switch(endpoint) {
+            case "workflow/submissions","workflow/receipt","workflow/pr" -> {
+                u.allows("warehouse"); u.need("request"); u.need("catalog");
+            }
+            case "workflow/inbox" -> {u.allows("supervisor"); u.need("approve");}
+            case "workflow/compare" -> {u.allows("buyer","supervisor"); u.need("quotes");}
+            case "workflow/po" -> {
+                u.allows("buyer"); u.need("order"); u.need("inventory"); u.need("quotes"); u.need("catalog");
+            }
+            default -> {u.need("catalog"); if(!endpoint.startsWith("parts/"))u.need("inventory");}
+        }
+        return u;
+    }
+
+    // The operation fixes both the grant scope and the business action. No commit route here.
+    @PostMapping("/internal/parts/api/workflow/{operation}")
+    Object workflow(@RequestHeader(value="X-Parts-Delegation",required=false) String grant,
+            @RequestHeader(value="Authorization",required=false) String auth,
+            @PathVariable String operation,@RequestBody Map<String,Object> args) {
+        if(auth==null||!MessageDigest.isEqual(("Bearer "+toolSecret).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8)))
+            throw error(HttpStatus.UNAUTHORIZED,"服务凭证无效");
+        var u=delegated(grant,"workflow/"+operation);
+        Object data=switch(operation) {
+            case "submissions" -> submissions(u);
+            case "receipt" -> receipt(u,num(args,"prId"));
+            case "inbox" -> inbox(u);
+            case "compare" -> {
+                long id=num(args,"prId");
+                var pr=s.get("pr",id);
+                yield map("pr",prView(u,pr),"choices",b.compare(u,id));
+            }
+            case "pr","po" -> {
+                var input=map("action",operation.equals("pr")?"SUBMIT_PR":"CREATE_PO","payload",args);
+                yield b.write(u,"workflow/"+operation,UUID.randomUUID().toString(),input,()->preview(u,input));
+            }
+            default -> throw error(HttpStatus.FORBIDDEN,"未开放此操作");
+        };
+        return map("code",200,"message","成功","data",data);
     }
     @GetMapping("/internal/parts/api/{group}/{operation}")
     Object tools(@RequestHeader(value="X-Parts-Delegation",required=false) String grant,
                  @RequestHeader(value="Authorization",required=false) String auth,@PathVariable String group,
                  @PathVariable String operation,@RequestParam Map<String,String> params) {
         if(auth==null || !MessageDigest.isEqual(("Bearer "+toolSecret).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8)))
-            throw error(HttpStatus.UNAUTHORIZED,"只读服务凭证无效");
+            throw error(HttpStatus.UNAUTHORIZED,"服务凭证无效");
         delegated(grant,group+"/"+operation);
         String name=params.getOrDefault("name",params.getOrDefault("partName","")).toLowerCase(Locale.ROOT);
         List<Map<String,Object>> rows=switch(group+"/"+operation) {
@@ -326,7 +376,7 @@ class Api {
     Object toolDetail(@RequestHeader(value="X-Parts-Delegation",required=false) String grant,
                  @RequestHeader(value="Authorization",required=false) String auth,@PathVariable String group,@PathVariable long id) {
         if(auth==null||!MessageDigest.isEqual(("Bearer "+toolSecret).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8)))
-            throw error(HttpStatus.UNAUTHORIZED,"只读服务凭证无效");
+            throw error(HttpStatus.UNAUTHORIZED,"服务凭证无效");
         delegated(grant,group+"/"+"get");
         Object data=switch(group) {
             case "parts" -> publicPart(s.get("part",id));
